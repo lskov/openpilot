@@ -132,6 +132,28 @@ anything in software.
 For general CPU and memory context alongside it, `selfdrive/debug/live_cpu_and_temp.py` already
 exists, and `selfdrive/debug/dump.py deviceState` prints the raw message.
 
+## When the fan ignores its speed signal
+
+A four-wire fan runs flat out when its PWM line is open. The closed loop then winds the duty down to
+0% and the fan keeps racing, so in the logs `pandaStates.fanPower` reads 0 while
+`peripheralState.fanSpeedRpm` stays far above the target. This device did exactly that on two of three
+logged drives: 30% asked, 0% duty, 5000 to 8600 rpm. On the third it held 1950 rpm. Check the PWM wire
+and its plugs first, that is the repair.
+
+No speed setting helps a fan in that state, but asking for 0 still does, because the panda then cuts the
+fan's power. `on_off` uses that to hold the temperature by switching instead:
+
+```bash
+echo '{"on_off": true}' > /data/fan_config.json && sudo systemctl restart comma
+```
+
+The fan stays off until `on_c` (75C at most, 72C with the ignition off) and then runs until `off_c` (68C).
+The panda runs the fan by itself while openpilot is starting or stopped, so it still races until openpilot
+is up. It is also still loud while it runs. A heat model fitted to those drives puts that at very roughly half the time
+once the device is warm, and more in a warm cabin. That is an estimate, not a measurement. If hardwared
+crashes while the fan is off, the fan stays off until a restart, so take a process alert seriously in this
+mode. Remove the file once the wire is fixed.
+
 ## Firmware route: backport pure PWM
 
 The better fix is to make the command mean duty cycle again, which is what upstream did. After it,

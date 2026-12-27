@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import math
 import os
 import numpy as np
 from abc import ABC, abstractmethod
@@ -26,6 +27,14 @@ class FanConfig:
   max_percent: int = 100            # ceiling, see note below
   force_percent: int | None = None  # bypass the controller entirely, for bring-up only
 
+  # For a fan that no longer follows its speed signal and races at full speed whenever it has power.
+  # Asking for 0 still works, because the panda then cuts the fan's power, so hold the temperature by
+  # switching: off until on_c, then on until off_c. A lower off_c does not make it quieter: at full
+  # speed the last few degrees take the longest.
+  on_off: bool = False
+  on_c: float = 75.0                # hardwared refuses to go onroad above 75C, so never later than that
+  off_c: float = 68.0
+
   # below this the fan counts as stalled, 0 disables the fanMalfunction alert
   min_rpm: int = 500
 
@@ -50,17 +59,29 @@ class FanConfig:
       cloudlog.exception(f"fan: could not read {path}, falling back to stock tuning")
       return config
 
-    known = {f.name for f in fields(config)}
-    for key, value in raw.items():
-      if key in known:
-        setattr(config, key, value)
-      else:
-        cloudlog.warning(f"fan: ignoring unknown config key {key!r}")
+    # this file is edited by hand, and a bad value must not take hardwared down with it
+    try:
+      known = {f.name for f in fields(config)}
+      for key, value in raw.items():
+        if key in known:
+          setattr(config, key, value)
+        else:
+          cloudlog.warning(f"fan: ignoring unknown config key {key!r}")
 
-    config.validate()
+      config.validate()
+    except Exception:
+      cloudlog.exception(f"fan: bad value in {path}, falling back to stock tuning")
+      return FanConfig()
+
     return config
 
   def validate(self) -> None:
+    for key in ("setpoint_c", "ff_lo_c", "ff_hi_c", "on_c", "off_c"):
+      value = float(getattr(self, key))
+      if not math.isfinite(value):
+        raise ValueError(f"{key} must be a number, not {value}")
+      setattr(self, key, value)
+
     self.min_percent = int(np.clip(self.min_percent, 0, 100))
     self.max_percent = int(np.clip(self.max_percent, 0, 100))
     if self.max_percent < self.min_percent:
@@ -76,6 +97,14 @@ class FanConfig:
       cloudlog.warning(f"fan: ff_hi_c {self.ff_hi_c} not above ff_lo_c {self.ff_lo_c}, using stock ramp")
       self.ff_lo_c, self.ff_hi_c = 60.0, 100.0
 
+    if not isinstance(self.on_off, bool):
+      raise ValueError(f"on_off must be true or false, not {self.on_off!r}")
+
+    # the 5C gap keeps the fan from switching every few seconds, the ceiling keeps it from coming on too late
+    if not (self.off_c + 5.0 <= self.on_c <= 75.0):
+      cloudlog.warning(f"fan: on_c {self.on_c} / off_c {self.off_c} not usable, using 75 / 68")
+      self.on_c, self.off_c = 75.0, 68.0
+
 
 class BaseFanController(ABC):
   @abstractmethod
@@ -90,6 +119,7 @@ class TiciFanController(BaseFanController):
     cloudlog.info(f"Setting up TICI fan handler: {self.config}")
 
     self.last_ignition = False
+    self.fan_on = False
     self.controller = PIDController(k_p=0, k_i=4e-3, rate=(1 / DT_HW))
 
   def update(self, cur_temp: float, ignition: bool) -> int:
@@ -106,6 +136,21 @@ class TiciFanController(BaseFanController):
                  ))
 
     self.last_ignition = ignition
+
+    if self.config.on_off and self.config.force_percent is None:
+      # keep a parked device clear of the 75C onroad limit, with the gap to off_c intact
+      on_c = self.config.on_c if ignition else min(self.config.on_c, 72.0)
+      off_c = min(self.config.off_c, on_c - 4.0)
+
+      # 0 is what the thermal zones read when they are missing: cool rather than trust it
+      if cur_temp >= on_c or cur_temp <= 0:
+        self.fan_on = True
+      elif cur_temp <= off_c:
+        self.fan_on = False
+
+      # 0 cuts the fan's power, so max_percent must not be able to round "on" down to it
+      return max(1, self.shape(max(demand, 30))) if self.fan_on else 0
+
     return self.shape(demand)
 
   def shape(self, demand: int) -> int:

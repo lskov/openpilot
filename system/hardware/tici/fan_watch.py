@@ -28,6 +28,8 @@ def main() -> None:
 
   config = FanConfig.load()
   forced = "" if config.force_percent is None else f", FORCED to {config.force_percent}%"
+  if config.on_off and config.force_percent is None:
+    forced = f", ON/OFF mode: on at {config.on_c:.0f}C, off at {config.off_c:.0f}C"
   print(f"setpoint {config.setpoint_c:.0f}C, command range {config.min_percent}-{config.max_percent}%{forced}\n")
   print(f"{'temp':>7} {'peak':>7} {'status':>10} {'desired':>8} {'rpm':>7} {'target':>7} {'ratio':>6}")
 

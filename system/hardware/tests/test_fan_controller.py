@@ -119,3 +119,61 @@ class TestFanConfig:
     path.write_text(json.dumps({"ff_lo_c": 90.0, "ff_hi_c": 50.0}))
     config = FanConfig.load(str(path))
     assert (config.ff_lo_c, config.ff_hi_c) == (60.0, 100.0)
+
+  @pytest.mark.parametrize("content", ['[1, 2]', '{"max_percent": "loud"}', '{"on_off": "true"}', '{"on_off": true, "on_c": "hot"}',
+                                       '{"setpoint_c": null}', '{"setpoint_c": NaN}', '{"ff_lo_c": Infinity}', '{"ff_hi_c": [100]}'])
+  def test_load_bad_value_is_stock(self, tmp_path, content):
+    path = tmp_path / "fan_config.json"
+    path.write_text(content)
+    assert FanConfig.load(str(path)) == FanConfig()
+
+
+class TestOnOff:
+  def test_off_by_default(self):
+    assert TiciFanController(FanConfig()).update(40, True) == 30
+
+  @pytest.mark.parametrize("ignition, on_c", [(True, 75.0), (False, 72.0)])
+  def test_switches_with_hysteresis(self, ignition, on_c):
+    controller = TiciFanController(FanConfig(on_off=True))
+    assert controller.update(40, ignition) == 0
+    assert controller.update(on_c - 0.1, ignition) == 0
+    assert controller.update(on_c, ignition) >= 30
+    assert controller.update(68.1, ignition) >= 30
+    assert controller.update(68, ignition) == 0
+    assert controller.update(on_c - 0.1, ignition) == 0
+
+  def test_hot_start_and_ignition_edge(self):
+    controller = TiciFanController(FanConfig(on_off=True))
+    assert controller.update(74, False) >= 30
+    assert controller.update(70, True) >= 30
+    assert controller.update(70, False) >= 30
+
+  def test_runs_when_temperatures_are_missing(self):
+    assert TiciFanController(FanConfig(on_off=True)).update(0, True) >= 30
+
+  def test_force_percent_still_wins(self):
+    assert TiciFanController(FanConfig(on_off=True, force_percent=0)).update(95, True) == 0
+
+  @pytest.mark.parametrize("on_c, off_c", [(80.0, 60.0), (65.0, 62.0), (60.0, 72.0)])
+  def test_unusable_thresholds_fall_back(self, tmp_path, on_c, off_c):
+    path = tmp_path / "fan_config.json"
+    path.write_text(json.dumps({"on_off": True, "on_c": on_c, "off_c": off_c}))
+    config = FanConfig.load(str(path))
+    assert (config.on_off, config.on_c, config.off_c) == (True, 75.0, 68.0)
+
+  def test_no_rapid_switching_when_parked(self):
+    controller = TiciFanController(FanConfig(on_off=True, on_c=75.0, off_c=70.0))
+    assert controller.update(72, False) >= 30
+    assert controller.update(69, False) >= 30
+    assert controller.update(68, False) == 0
+
+  @pytest.mark.parametrize("ignition", [True, False])
+  @pytest.mark.parametrize("max_percent", [0, 1, 30])
+  def test_max_percent_cannot_keep_it_off(self, max_percent, ignition):
+    controller = TiciFanController(FanConfig(on_off=True, max_percent=max_percent))
+    assert controller.update(80, ignition) > 0
+
+  def test_quoted_number_is_accepted(self, tmp_path):
+    path = tmp_path / "fan_config.json"
+    path.write_text('{"setpoint_c": "80"}')
+    assert TiciFanController(FanConfig.load(str(path))).update(50, True) == 30
