@@ -154,7 +154,7 @@ class TestOnOff:
   def test_force_percent_still_wins(self):
     assert TiciFanController(FanConfig(on_off=True, force_percent=0)).update(95, True) == 0
 
-  @pytest.mark.parametrize("on_c, off_c", [(80.0, 60.0), (65.0, 62.0), (60.0, 72.0)])
+  @pytest.mark.parametrize("on_c, off_c", [(86.0, 60.0), (65.0, 62.0), (60.0, 72.0)])
   def test_unusable_thresholds_fall_back(self, tmp_path, on_c, off_c):
     path = tmp_path / "fan_config.json"
     path.write_text(json.dumps({"on_off": True, "on_c": on_c, "off_c": off_c}))
@@ -177,3 +177,17 @@ class TestOnOff:
     path = tmp_path / "fan_config.json"
     path.write_text('{"setpoint_c": "80"}')
     assert TiciFanController(FanConfig.load(str(path))).update(50, True) == 30
+
+  def test_high_threshold_only_counts_while_driving(self):
+    controller = TiciFanController(FanConfig(on_off=True, on_c=85.0, off_c=78.0))
+    assert controller.update(84.9, True, True) == 0
+    assert controller.update(85, True, True) >= 30
+    assert controller.update(78, True, True) == 0
+    # ignition on but not started yet: above 75C hardwared would never let it start
+    assert controller.update(75, True, False) >= 30
+    assert controller.update(71, True, False) == 0
+    # parked after a hot drive
+    assert controller.update(80, True, True) == 0
+    assert controller.update(80, False, False) >= 30
+    assert controller.update(68.1, False, False) >= 30
+    assert controller.update(68, False, False) == 0

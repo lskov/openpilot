@@ -32,7 +32,7 @@ class FanConfig:
   # switching: off until on_c, then on until off_c. A lower off_c does not make it quieter: at full
   # speed the last few degrees take the longest.
   on_off: bool = False
-  on_c: float = 75.0                # hardwared refuses to go onroad above 75C, so never later than that
+  on_c: float = 75.0                # up to 85 is used while driving, see update() for when it is not
   off_c: float = 68.0
 
   # below this the fan counts as stalled, 0 disables the fanMalfunction alert
@@ -101,14 +101,14 @@ class FanConfig:
       raise ValueError(f"on_off must be true or false, not {self.on_off!r}")
 
     # the 5C gap keeps the fan from switching every few seconds, the ceiling keeps it from coming on too late
-    if not (self.off_c + 5.0 <= self.on_c <= 75.0):
+    if not (self.off_c + 5.0 <= self.on_c <= 85.0):
       cloudlog.warning(f"fan: on_c {self.on_c} / off_c {self.off_c} not usable, using 75 / 68")
       self.on_c, self.off_c = 75.0, 68.0
 
 
 class BaseFanController(ABC):
   @abstractmethod
-  def update(self, cur_temp: float, ignition: bool) -> int:
+  def update(self, cur_temp: float, ignition: bool, onroad: bool = False) -> int:
     pass
 
 
@@ -122,7 +122,7 @@ class TiciFanController(BaseFanController):
     self.fan_on = False
     self.controller = PIDController(k_p=0, k_i=4e-3, rate=(1 / DT_HW))
 
-  def update(self, cur_temp: float, ignition: bool) -> int:
+  def update(self, cur_temp: float, ignition: bool, onroad: bool = False) -> int:
     self.controller.pos_limit = 100 if ignition else 30
     self.controller.neg_limit = 30 if ignition else 0
 
@@ -138,8 +138,9 @@ class TiciFanController(BaseFanController):
     self.last_ignition = ignition
 
     if self.config.on_off and self.config.force_percent is None:
-      # keep a parked device clear of the 75C onroad limit, with the gap to off_c intact
-      on_c = self.config.on_c if ignition else min(self.config.on_c, 72.0)
+      # hardwared refuses to go onroad above 75C, so a higher on_c only counts once it is there, and a
+      # parked device is kept clear of that limit. The gap to off_c stays intact either way.
+      on_c = self.config.on_c if onroad else min(self.config.on_c, 75.0 if ignition else 72.0)
       off_c = min(self.config.off_c, on_c - 4.0)
 
       # 0 is what the thermal zones read when they are missing: cool rather than trust it

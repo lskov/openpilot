@@ -147,7 +147,12 @@ fan's power. `on_off` uses that to hold the temperature by switching instead:
 echo '{"on_off": true}' > /data/fan_config.json && sudo systemctl restart comma
 ```
 
-The fan stays off until `on_c` (75C at most, 72C with the ignition off) and then runs until `off_c` (68C).
+The fan stays off until `on_c` (75C) and then runs until `off_c` (68C). `on_c` can go up to 85, but that
+only counts while driving: until the device is onroad it is capped at 75C, where hardwared would refuse to
+start, and at 72C with the ignition off. `off_c` is lowered along with it, to at most 71C and 68C. If openpilot
+restarts while the device is above 75C, it will not start again until it has cooled to 75C, which can take
+about a minute. Above 75C the SoC has less room before it throttles, which shows up
+as lag alerts, so go back to 75 if those appear.
 The panda runs the fan by itself while openpilot is starting or stopped, so it still races until openpilot
 is up. It is also still loud while it runs. A heat model fitted to those drives puts that at very roughly half the time
 once the device is warm, and more in a warm cabin. That is an estimate, not a measurement. If hardwared
