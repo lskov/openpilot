@@ -3,57 +3,40 @@ import pytest
 
 from openpilot.system.hardware.fan_controller import FanConfig, TiciFanController
 
-ALL_CONTROLLERS = [TiciFanController]
-
-def patched_controller(mocker, controller_class):
-  mocker.patch("os.system", new=mocker.Mock())
-  return controller_class()
-
 class TestFanController:
-  def wind_up(self, controller, ignition=True):
-    for _ in range(1000):
-      controller.update(100, ignition)
+  def test_even_ramp_while_driving(self):
+    controller = TiciFanController(FanConfig())
+    temps = [t / 10 for t in range(300, 1101)]
+    out = [controller.update(t, True, True) for t in temps]
+    assert out[0] == 30 and out[-1] == 60
+    assert all(0 <= b - a <= 1 for a, b in zip(out, out[1:], strict=False))
+    # the speed follows the temperature alone: no memory, so cooling down gives the same numbers
+    assert [controller.update(t, True, True) for t in reversed(temps)] == out[::-1]
 
-  def wind_down(self, controller, ignition=False):
-    for _ in range(1000):
-      controller.update(10, ignition)
+  @pytest.mark.parametrize("temp, expected", [(40, 30), (70, 30), (76, 45), (82, 60), (100, 60)])
+  def test_ramp_points(self, temp, expected):
+    assert TiciFanController(FanConfig()).update(temp, True, True) == expected
 
-  @pytest.mark.parametrize("controller_class", ALL_CONTROLLERS)
-  def test_hot_onroad(self, mocker, controller_class):
-    controller = patched_controller(mocker, controller_class)
-    self.wind_up(controller)
-    assert controller.update(100, True) >= 70
+  def test_never_asks_for_more_than_the_pwm_limit(self):
+    for config in (FanConfig(), FanConfig(on_off=True), FanConfig(ramp_lo_c=50.0, ramp_hi_c=55.0)):
+      controller = TiciFanController(config)
+      assert max(controller.update(t, i, o) for t in range(131) for i in (True, False) for o in (True, False)) <= 60
 
-  @pytest.mark.parametrize("controller_class", ALL_CONTROLLERS)
-  def test_offroad_limits(self, mocker, controller_class):
-    controller = patched_controller(mocker, controller_class)
-    self.wind_up(controller)
-    assert controller.update(100, False) <= 30
+  def test_cools_harder_until_it_may_start(self):
+    controller = TiciFanController(FanConfig())
+    assert controller.update(50, True, False) == 30
+    assert controller.update(72, True, False) == 60
+    assert controller.update(72, True, True) == 35
 
-  @pytest.mark.parametrize("controller_class", ALL_CONTROLLERS)
-  def test_no_fan_wear(self, mocker, controller_class):
-    controller = patched_controller(mocker, controller_class)
-    self.wind_down(controller)
-    assert controller.update(10, False) == 0
-
-  @pytest.mark.parametrize("controller_class", ALL_CONTROLLERS)
-  def test_limited(self, mocker, controller_class):
-    controller = patched_controller(mocker, controller_class)
-    self.wind_up(controller, True)
-    assert controller.update(100, True) == 100
-
-  @pytest.mark.parametrize("controller_class", ALL_CONTROLLERS)
-  def test_windup_speed(self, mocker, controller_class):
-    controller = patched_controller(mocker, controller_class)
-    self.wind_down(controller, True)
-    for _ in range(10):
-      controller.update(90, True)
-    assert controller.update(90, True) >= 60
+  def test_offroad_limits(self):
+    controller = TiciFanController(FanConfig())
+    assert controller.update(100, False) == 30
+    assert controller.update(60, False) == 0
 
 
 class TestFanConfig:
-  def test_defaults_match_stock(self, mocker):
-    controller = patched_controller(mocker, TiciFanController)
+  def test_defaults_do_not_scale(self):
+    controller = TiciFanController(FanConfig())
     for demand in range(101):
       assert controller.shape(demand) == demand
 
@@ -64,10 +47,7 @@ class TestFanConfig:
     assert controller.shape(50) == 15
     assert controller.shape(0) == 0
 
-    # a fan that tops out at 2000 RPM can never reach the 6600 RPM the firmware asks for at 100%
-    for _ in range(1000):
-      controller.update(100, True)
-    assert controller.update(100, True) == 30
+    assert controller.update(100, True) == 18
 
   def test_min_percent_is_a_floor_only_while_running(self, mocker):
     mocker.patch("os.system", new=mocker.Mock())
@@ -83,14 +63,8 @@ class TestFanConfig:
     assert controller.update(10, False) == 67
     assert controller.update(100, True) == 67
 
-  def test_setpoint_changes_when_the_fan_spins_up(self, mocker):
-    mocker.patch("os.system", new=mocker.Mock())
-    cool = TiciFanController(FanConfig(setpoint_c=85.0, ff_lo_c=70.0, ff_hi_c=110.0))
-    stock = TiciFanController(FanConfig())
-    for _ in range(100):
-      cool_out = cool.update(78, True)
-      stock_out = stock.update(78, True)
-    assert cool_out < stock_out
+  def test_ramp_can_be_moved(self):
+    assert TiciFanController(FanConfig(ramp_lo_c=75.0, ramp_hi_c=87.0)).update(81, True, True) == 45
 
   def test_load_missing_file_is_stock(self, tmp_path):
     assert FanConfig.load(str(tmp_path / "nope.json")) == FanConfig()
@@ -114,14 +88,15 @@ class TestFanConfig:
     assert config.force_percent == 100
     assert config.min_rpm == 0
 
-  def test_validate_rejects_inverted_feedforward_ramp(self, tmp_path):
+  @pytest.mark.parametrize("lo, hi", [(90.0, 50.0), (80.0, 82.0), (70.0, 95.0)])
+  def test_validate_rejects_unusable_ramp(self, tmp_path, lo, hi):
     path = tmp_path / "fan_config.json"
-    path.write_text(json.dumps({"ff_lo_c": 90.0, "ff_hi_c": 50.0}))
+    path.write_text(json.dumps({"ramp_lo_c": lo, "ramp_hi_c": hi}))
     config = FanConfig.load(str(path))
-    assert (config.ff_lo_c, config.ff_hi_c) == (60.0, 100.0)
+    assert (config.ramp_lo_c, config.ramp_hi_c) == (70.0, 82.0)
 
   @pytest.mark.parametrize("content", ['[1, 2]', '{"max_percent": "loud"}', '{"on_off": "true"}', '{"on_off": true, "on_c": "hot"}',
-                                       '{"setpoint_c": null}', '{"setpoint_c": NaN}', '{"ff_lo_c": Infinity}', '{"ff_hi_c": [100]}'])
+                                       '{"ramp_lo_c": null}', '{"ramp_lo_c": NaN}', '{"ramp_hi_c": Infinity}', '{"ramp_hi_c": [100]}'])
   def test_load_bad_value_is_stock(self, tmp_path, content):
     path = tmp_path / "fan_config.json"
     path.write_text(content)
@@ -175,7 +150,7 @@ class TestOnOff:
 
   def test_quoted_number_is_accepted(self, tmp_path):
     path = tmp_path / "fan_config.json"
-    path.write_text('{"setpoint_c": "80"}')
+    path.write_text('{"ramp_lo_c": "75"}')
     assert TiciFanController(FanConfig.load(str(path))).update(50, True) == 30
 
   def test_high_threshold_only_counts_while_driving(self):

@@ -6,23 +6,25 @@ import numpy as np
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields
 
-from openpilot.common.realtime import DT_HW
 from openpilot.common.swaglog import cloudlog
-from openpilot.common.pid import PIDController
 
 # Tuning for a non-stock fan lives in a plain JSON file instead of the source, so it can be
 # changed on a prebuilt install without a rebuild. A missing or empty file gives stock behaviour.
 FAN_CONFIG_PATH = os.getenv("FAN_CONFIG_PATH", "/data/fan_config.json")
 
+# Percent of the panda's rpm scale. MAX_DEMAND goes with the 60% PWM limit in the panda firmware (fan_max_pwm
+# in board/boards/dos.h): asking for more would not make the fan any faster.
+MIN_DEMAND = 30
+MAX_DEMAND = 60
+
 
 @dataclass
 class FanConfig:
-  # temperature control
-  setpoint_c: float = 75.0          # temperature the controller holds
-  ff_lo_c: float = 60.0             # feedforward starts ramping here
-  ff_hi_c: float = 100.0            # feedforward reaches full output here
+  # while driving, the fan runs at MIN_DEMAND up to ramp_lo_c and then rises evenly to MAX_DEMAND at ramp_hi_c
+  ramp_lo_c: float = 70.0
+  ramp_hi_c: float = 82.0
 
-  # output shaping, applied to the controller's 0-100 demand before it goes to the panda
+  # output shaping, applied to the demand before it goes to the panda
   min_percent: int = 0              # floor whenever the fan is asked to run at all
   max_percent: int = 100            # ceiling, see note below
   force_percent: int | None = None  # bypass the controller entirely, for bring-up only
@@ -39,10 +41,11 @@ class FanConfig:
   min_rpm: int = 500
 
   # max_percent is the knob that matters for an aftermarket fan. The panda firmware shipped with
-  # this build treats set_fan_power() as a target RPM request (target = 6600 * percent / 100 on a
-  # tres) and closes the loop on the tachometer. A typical PC fan tops out far below 6600 RPM, so
-  # every demand above 100 * fan_max_rpm / 6600 is unreachable, the firmware's integrator saturates
-  # and the fan just runs flat out. Setting max_percent to that ratio restores proportional control.
+  # this build treats set_fan_power() as a target RPM request (target = 6500 * percent / 100 on a
+  # dos) and closes the loop on the tachometer. For a fan that cannot reach the 3900 RPM of MAX_DEMAND
+  # the firmware's integrator saturates at its PWM limit and the fan just stays there. Setting
+  # max_percent to 100 * fan_max_rpm / 3900 restores proportional control when min_percent is 0,
+  # fan_calibrate.py works it out for the rest.
   # On the newer pure-PWM firmware set_fan_power() is the duty cycle directly and max_percent simply
   # caps it. See docs/fan-mod-tici.md.
 
@@ -76,7 +79,7 @@ class FanConfig:
     return config
 
   def validate(self) -> None:
-    for key in ("setpoint_c", "ff_lo_c", "ff_hi_c", "on_c", "off_c"):
+    for key in ("ramp_lo_c", "ramp_hi_c", "on_c", "off_c"):
       value = float(getattr(self, key))
       if not math.isfinite(value):
         raise ValueError(f"{key} must be a number, not {value}")
@@ -93,9 +96,10 @@ class FanConfig:
 
     self.min_rpm = max(0, int(self.min_rpm))
 
-    if self.ff_hi_c <= self.ff_lo_c:
-      cloudlog.warning(f"fan: ff_hi_c {self.ff_hi_c} not above ff_lo_c {self.ff_lo_c}, using stock ramp")
-      self.ff_lo_c, self.ff_hi_c = 60.0, 100.0
+    # less than 5C apart is a step rather than a ramp, and above 88C leaves too little room before the 96C overheat limit
+    if not (self.ramp_lo_c + 5.0 <= self.ramp_hi_c <= 88.0):
+      cloudlog.warning(f"fan: ramp {self.ramp_lo_c} to {self.ramp_hi_c} not usable, using 70 to 82")
+      self.ramp_lo_c, self.ramp_hi_c = 70.0, 82.0
 
     if not isinstance(self.on_off, bool):
       raise ValueError(f"on_off must be true or false, not {self.on_off!r}")
@@ -118,24 +122,19 @@ class TiciFanController(BaseFanController):
     self.config = FanConfig.load() if config is None else config
     cloudlog.info(f"Setting up TICI fan handler: {self.config}")
 
-    self.last_ignition = False
     self.fan_on = False
-    self.controller = PIDController(k_p=0, k_i=4e-3, rate=(1 / DT_HW))
 
   def update(self, cur_temp: float, ignition: bool, onroad: bool = False) -> int:
-    self.controller.pos_limit = 100 if ignition else 30
-    self.controller.neg_limit = 30 if ignition else 0
-
-    if ignition != self.last_ignition:
-      self.controller.reset()
-
-    error = cur_temp - self.config.setpoint_c
-    demand = int(self.controller.update(
-                   error=error,
-                   feedforward=np.interp(cur_temp, [self.config.ff_lo_c, self.config.ff_hi_c], [0, 100])
-                 ))
-
-    self.last_ignition = ignition
+    # A plain ramp instead of upstream's PI controller, whose integrator snaps to its 30% floor at 72C and
+    # doubles the fan speed in one step.
+    if ignition:
+      lo, hi = self.config.ramp_lo_c, self.config.ramp_hi_c
+      if not onroad:
+        # hardwared refuses to go onroad above 75C, so be at full speed before that
+        lo, hi = min(lo, 62.0), min(hi, 72.0)
+      demand = int(np.interp(cur_temp, [lo, hi], [MIN_DEMAND, MAX_DEMAND]))
+    else:
+      demand = int(np.interp(cur_temp, [60.0, 72.0], [0, MIN_DEMAND]))
 
     if self.config.on_off and self.config.force_percent is None:
       # hardwared refuses to go onroad above 75C, so a higher on_c only counts once it is there, and a
@@ -150,12 +149,12 @@ class TiciFanController(BaseFanController):
         self.fan_on = False
 
       # 0 cuts the fan's power, so max_percent must not be able to round "on" down to it
-      return max(1, self.shape(max(demand, 30))) if self.fan_on else 0
+      return max(1, self.shape(max(demand, MIN_DEMAND))) if self.fan_on else 0
 
     return self.shape(demand)
 
   def shape(self, demand: int) -> int:
-    """Map the controller's 0-100 demand onto what this device's fan can actually deliver."""
+    """Map the demand onto what this device's fan can actually deliver."""
     if self.config.force_percent is not None:
       return self.config.force_percent
 

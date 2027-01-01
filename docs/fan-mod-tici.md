@@ -5,9 +5,9 @@
 The panda firmware this build ships does not command PWM duty, it commands a **target RPM**.
 `set_fan_power(67)` does not mean "run at 67% duty", it means "spin at 67% of 6600 rpm", which is
 4422 rpm. Whether that is a problem depends entirely on the fan you fitted, so measure before you
-tune. A fan that reaches 6600 rpm tracks the command across the whole range and needs no
-configuration at all. A fan that tops out well below it can never reach the target, the firmware's
-integrator winds up to 100% duty and stays there, and the fan is left with two states, off and flat
+tune. The controller asks for 60% at most, so a fan that reaches about 3900 rpm needs no configuration
+at all. A fan that tops out well below it can never reach the target, the firmware's
+integrator winds up to its duty limit and stays there, and the fan is left with two states, off and flat
 out, with the temperature controller having no authority in between.
 
 Upstream removed the ambiguity in commaai/panda `a2064b8`, "Change fan to use pure pwm", on
@@ -59,13 +59,13 @@ fan_state.power = CLAMP(fan_state.error_integral, 0U, current_board->fan_max_pwm
 ```
 
 `fan_max_rpm` is 6600 on a tres. Two things follow. A fan that cannot reach the target saturates the
-integrator at 100%, and a fan with **no tachometer connected at all** reads zero rpm forever, which
+integrator at the duty limit, and a fan with **no tachometer connected at all** reads zero rpm forever, which
 saturates it just the same and additionally trips openpilot's `fanMalfunction` alert.
 
 ## Software route: calibrate the command range
 
 The fan controller now reads its tuning from `/data/fan_config.json`. The file is optional and a
-missing file gives exactly the stock behaviour, so nothing changes until you write one. Because it is
+missing file gives the default curve described below. Because it is
 plain JSON read at process start, it works on a prebuilt install with no rebuild.
 
 Measure the fan first. Stop openpilot over ssh, since pandad holds the panda, then sweep it. This is
@@ -78,18 +78,21 @@ cd /data/openpilot && ./system/hardware/tici/fan_calibrate.py
 sudo systemctl restart comma
 ```
 
-The script detects which firmware the panda is running, steps the command from 0 to 100%, records the
+Run it in the car. On a USB supply the fan is far weaker and the suggested config would leave the device
+hot, so `--write` refuses without car power. A config with `max_percent` below 100 from before the 60%
+limit was added has to be made again.
+
+The script detects which firmware the panda is running, steps the command from 0 to 60%, records the
 rpm and the duty the firmware actually applied at each step, and prints a suggested config. Re-run it
 with `--write` to save that config. Reboot afterwards.
 
 The keys it sets are these. `max_percent` is the important one: on the closed-loop firmware it should
-be `100 * fan_max_rpm / 6600`, so a 2100 rpm fan wants roughly 32, and the controller's full 0 to 100%
-demand is then mapped into 0 to 32% of command, which is 0 to 2100 rpm of target. That restores real
-proportional control. `min_percent` is the floor applied whenever the fan runs at all, for a fan that
+be the fan's top speed in percent of the 3900 rpm the controller asks for at most, so a 2100 rpm fan wants
+roughly 54, and the controller's 60% then becomes 32% of command, which is 2100 rpm of target. That
+restores real proportional control. With a `min_percent` it has to be lower, and the script works it out. `min_percent` is the floor applied whenever the fan runs at all, for a fan that
 will not start from rest at low duty. `min_rpm` is the threshold below which openpilot calls the fan
 broken, and setting it to 0 disables the `fanMalfunction` alert for a fan with no tachometer wired.
-`setpoint_c`, `ff_lo_c` and `ff_hi_c` move the temperature target and the feedforward ramp, which is
-how you trade noise against cooling. `force_percent` pins the output to a fixed value and exists for
+`ramp_lo_c` and `ramp_hi_c` move the ramp described below, which is how you trade noise against cooling. `force_percent` pins the output to a fixed value and exists for
 bring-up only, since it runs the fan offroad as well and wears it out.
 
 A worked example for a fan measured at 2100 rpm that will not start below 20% command:
@@ -97,10 +100,27 @@ A worked example for a fan measured at 2100 rpm that will not start below 20% co
 ```json
 {
   "min_percent": 20,
-  "max_percent": 32,
+  "max_percent": 41,
   "min_rpm": 450
 }
 ```
+
+## The speed curve and the 60% limit
+
+While driving the fan runs at 30% (1950 rpm) up to 70C and then rises evenly to 60% (3900 rpm) at 82C. With
+the ignition on but openpilot not yet started it is at 60% from 72C, because hardwared refuses to start above 75C.
+Upstream's controller holds 30% to 72C, then doubles the speed in one step because its integrator snaps to
+the 30% floor, and only drops back near 60C.
+
+The fan's PWM duty never goes above 60%. That limit sits in the panda firmware, `fan_max_pwm` in
+`board/boards/dos.h` of lskov/panda, so it holds whatever openpilot asks for, `force_percent` included.
+`MAX_DEMAND` in `fan_controller.py` matches it.
+
+It costs cooling. 60% duty is about 3850 rpm in the car, where the old limit allowed 6500. From two logged
+drives I estimate the device runs about 8C hotter once the fan is at its limit: around 84C in a 40C cabin
+and 94C in a 50C one, where openpilot stops at 96C. Those come from a two-point fit, so a very hot cabin may
+well reach the limit. In ordinary driving the even curve runs about 5C hotter than upstream's controller, and
+if openpilot restarts while the device is above 75C it first has to cool down. To undo it, raise both numbers.
 
 ## Watching it work
 
@@ -119,13 +139,13 @@ between the last two.
 ```
    temp    peak     status  desired     rpm  target  ratio
   77.5C   77.5C     yellow      34%    2210    2244    98%
-  88.1C   88.1C        red     100%    6480    6600    98%
-  91.0C   91.0C        red     100%    3100    6600    47%
+  88.1C   88.1C     yellow      60%    3850    3960    97%
+  91.0C   91.0C     yellow      60%    1900    3960    48%
 ```
 
 Read the ratio first. Well under 100% means the fan is not delivering what it was told to, which is a
 fan or firmware problem and the calibration sweep is where to look. Sitting near 100% while desired is
-pinned at 100% and the temperature still climbs means the opposite: the fan is doing everything asked
+pinned at 60% and the temperature still climbs means the opposite: the fan is doing everything asked
 of it and the limit is elsewhere, usually the airflow path or the heatsink contact rather than
 anything in software.
 
@@ -161,7 +181,10 @@ mode. Remove the file once the wire is fixed.
 
 ## Firmware route: backport pure PWM
 
-The better fix is to make the command mean duty cycle again, which is what upstream did. After it,
+This route drops the 60% limit: the steps below remove `fan_max_pwm`. Keep a clamp to 60 in `fan_set_power()`
+if you ever do this, and start from the panda commit this branch pins instead of `0e7a3fd`.
+
+It would make the command mean duty cycle again, which is what upstream did. After it,
 `set_fan_power()` writes the duty straight to `TIM3_CH3`, the tachometer is used for reporting only,
 and the fan's own top speed stops mattering. `max_percent` then just caps duty and can stay at 100.
 
@@ -273,7 +296,7 @@ Master has moved a long way regardless, roughly 2300 commits, and four of those 
 worth backporting. AGNOS went from 12.8 to 19.7, and that one is entangled with thermals: AGNOS 18.1
 raised the LMH throttling threshold, which is why master then raised the fan setpoint by 5 C on tici
 and tizi in #38100. Taking that fan change without the AGNOS change would just run the device hotter
-for no reason, which is why it is exposed here as `setpoint_c` rather than applied. The panda pin
+for no reason, which is why it is not applied here. The panda pin
 moved on and picked up a new health packet along the way, and since the packet version is hashed into
 both the firmware and `panda/python`, a bump has to move both together, unlike the fan driver
 backport above which touches neither. The tree was restructured, everything under `openpilot/` and

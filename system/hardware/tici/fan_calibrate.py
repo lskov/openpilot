@@ -15,7 +15,7 @@ import time
 
 from panda import Panda
 
-from openpilot.system.hardware.fan_controller import FAN_CONFIG_PATH, FanConfig
+from openpilot.system.hardware.fan_controller import FAN_CONFIG_PATH, MAX_DEMAND, FanConfig
 
 # what the panda's closed-loop firmware believes the fan tops out at
 STOCK_MAX_RPM = {
@@ -25,6 +25,7 @@ STOCK_MAX_RPM = {
 }
 
 SPIN_UP_RPM = 100    # above this the fan counts as actually turning
+MIN_VOLTAGE_MV = 9000  # below this the device is not running on car power
 DUTY_TOLERANCE = 2   # how far applied duty may sit from the command and still count as a match
 
 
@@ -54,7 +55,8 @@ def is_pure_pwm(results: list[tuple[int, int, int]]) -> bool:
 
 def sweep(panda: Panda, step: int, dwell: float) -> list[tuple[int, int, int]]:
   results = []
-  for command in range(0, 101, step):
+  # the controller never asks for more than MAX_DEMAND
+  for command in range(0, MAX_DEMAND + 1, step):
     panda.set_fan_power(command)
     rpm, power = sample(panda, dwell)
     results.append((command, rpm, power))
@@ -87,8 +89,11 @@ def recommend(results: list[tuple[int, int, int]], pure_pwm: bool, hw_type: byte
   else:
     # the command is a target RPM of STOCK_MAX_RPM * command / 100. Anything above what the fan can
     # reach is unreachable, the firmware's integrator saturates and the fan just runs flat out.
-    stock_max = STOCK_MAX_RPM.get(hw_type, 6600)
-    config.max_percent = int(min(100, max(config.min_percent, round(100 * max_rpm / stock_max))))
+    reach = 100 * max_rpm / STOCK_MAX_RPM.get(hw_type, 6600)
+    # a fan that gets to MAX_DEMAND needs no scaling, which would only take cooling away
+    reach = MAX_DEMAND if reach >= 0.9 * MAX_DEMAND else reach
+    # shape() adds min_percent to the scaled demand, so scale such that MAX_DEMAND lands on what the fan reaches
+    config.max_percent = round(config.min_percent + max(0, reach - config.min_percent) * 100 / MAX_DEMAND)
 
   return config
 
@@ -106,6 +111,14 @@ def main() -> None:
       raise SystemExit("this is not an internal panda, there is no fan on it")
 
     hw_type = bytes(panda.get_type())
+
+    # on a USB supply the fan is far weaker, and a config made from that would leave the device hot in the car
+    voltage = panda.health()['voltage']
+    if voltage < MIN_VOLTAGE_MV:
+      print(f"WARNING: only {voltage / 1000:.1f} V from the car. These numbers will be too low, run this in the car.")
+      if args.write:
+        raise SystemExit("not writing a config without car power")
+
     panda.set_heartbeat_disabled()
 
     try:
@@ -116,6 +129,7 @@ def main() -> None:
 
   pure_pwm = is_pure_pwm(results)
   stock_max = STOCK_MAX_RPM.get(hw_type, 6600)
+  target_max = round(stock_max * MAX_DEMAND / 100)
   max_rpm = max((r for c, r, _ in results if c > 0), default=0)
 
   print("\nfan firmware:")
@@ -130,14 +144,12 @@ def main() -> None:
   if max_rpm <= SPIN_UP_RPM:
     print("  the tachometer never read above idle. Either the fan is not turning at all, or it has no")
     print("  tachometer wired to the panda. min_rpm is set to 0 so the fan malfunction alert stays quiet.")
-  elif pure_pwm or max_rpm >= 0.95 * stock_max:
+  elif pure_pwm or max_rpm >= 0.9 * target_max:
     print(f"  tops out around {max_rpm} rpm and tracks the command across the range. Nothing to correct,")
-    print("  the stock tuning already reaches everything this fan can do.")
+    print(f"  it reaches the {MAX_DEMAND}% the controller asks for at most.")
   else:
-    reachable = round(100 * max_rpm / stock_max)
-    print(f"  tops out around {max_rpm} rpm against a {stock_max} rpm scale, so only the bottom")
-    print(f"  {reachable}% of the command range is reachable. Above that the firmware's integrator")
-    print("  saturates and the fan simply runs flat out.")
+    print(f"  tops out around {max_rpm} rpm, short of the {target_max} rpm the controller asks for at most, so")
+    print("  the command range is scaled down to what it reaches.")
 
   config = recommend(results, pure_pwm, hw_type)
   payload = json.dumps(config.__dict__, indent=2)

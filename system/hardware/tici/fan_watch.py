@@ -7,15 +7,15 @@ Run it with openpilot running, unlike fan_calibrate.py which needs the panda fre
 
   ./system/hardware/tici/fan_watch.py
 
-Leave it going for a drive. If maxTempC keeps climbing while desired is pinned at 100% and the fan
-is at full rpm, the fan is not the bottleneck and the airflow path is worth looking at.
+Leave it going for a drive. If maxTempC keeps climbing while desired is pinned at 60%, the most
+the controller asks for, and the fan delivers it, the fan is not the bottleneck and the airflow path is worth looking at.
 """
 import argparse
 import time
 
 from cereal.messaging import SubMaster
 
-from openpilot.system.hardware.fan_controller import FanConfig
+from openpilot.system.hardware.fan_controller import MAX_DEMAND, MIN_DEMAND, FanConfig
 
 # the scale the closed-loop panda firmware maps a command percentage onto
 STOCK_MAX_RPM = 6600
@@ -30,7 +30,8 @@ def main() -> None:
   forced = "" if config.force_percent is None else f", FORCED to {config.force_percent}%"
   if config.on_off and config.force_percent is None:
     forced = f", ON/OFF mode: on at {config.on_c:.0f}C, off at {config.off_c:.0f}C while driving (earlier when parked)"
-  print(f"setpoint {config.setpoint_c:.0f}C, command range {config.min_percent}-{config.max_percent}%{forced}\n")
+  ramp = f"{MIN_DEMAND}% up to {config.ramp_lo_c:.0f}C, rising to {MAX_DEMAND}% at {config.ramp_hi_c:.0f}C"
+  print(f"{ramp}, command range {config.min_percent}-{config.max_percent}%{forced}\n")
   print(f"{'temp':>7} {'peak':>7} {'status':>10} {'desired':>8} {'rpm':>7} {'target':>7} {'ratio':>6}")
 
   sm = SubMaster(['deviceState', 'peripheralState'])
